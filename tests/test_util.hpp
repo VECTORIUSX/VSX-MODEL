@@ -4,8 +4,8 @@
 #include <cmath>
 #include <string>
 
-static int g_checks = 0;
-static int g_fails = 0;
+inline int g_checks = 0;
+inline int g_fails = 0;
 
 void run_all_tests();
 
