@@ -1,0 +1,7 @@
+.superpowers/
+models/
+*.exe
+*.obj
+tests/fixture.vocab
+tests/fixture.wts
+tests/tag_test.txt
