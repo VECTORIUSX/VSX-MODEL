@@ -42,6 +42,9 @@
 ```cpp
 #pragma once
 #include <string>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 namespace vsx {
 
@@ -59,7 +62,12 @@ inline constexpr double kEps = 1e-5f;     // RMSNorm epsilon
 inline const char* kCkptPath = "models/vsx.wts";
 inline const char* kVocabPath = "models/vsx.vocab";
 
-void utf8_console();
+inline void utf8_console() {
+#ifdef _WIN32
+    SetConsoleOutputCP(CP_UTF8);
+    SetConsoleCP(CP_UTF8);
+#endif
+}
 
 }  // namespace vsx
 ```
@@ -2524,24 +2532,9 @@ int main(int argc, char** argv) {
 }
 ```
 
-Also add the `max_seq()` accessor to `src/model.h` public section:
-```cpp
-    int max_seq() const { return max_seq_; }
-```
+The `max_seq()` accessor was already added to `src/model.h` in Task 7 — verify it exists (`int max_seq() const { return max_seq_; }`) and skip if present.
 
-- [ ] **Step 4: Add `vsx::utf8_console()` to `src/config.h`'s implementation** — create `src/util.cpp`:
-
-```cpp
-#include "config.h"
-#include <windows.h>
-
-namespace vsx {
-void utf8_console() {
-    SetConsoleOutputCP(CP_UTF8);
-    SetConsoleCP(CP_UTF8);
-}
-}
-```
+- [ ] **Step 4: Verify `utf8_console()` is inline in `src/config.h`** (added in Task 1 — do NOT create `util.cpp`; a second definition would be an ODR violation).
 
 - [ ] **Step 5: Build and smoke-test all subcommands**
 
@@ -2562,7 +2555,7 @@ Expected: `0 checks, 0 fails` → actually all accumulated checks pass: `N check
 - [ ] **Step 7: Commit**
 
 ```bash
-git add src/main.cpp src/tokenizer.h src/tokenizer.cpp src/util.cpp src/model.h
+git add src/main.cpp src/tokenizer.h src/tokenizer.cpp src/model.h
 git commit -m "feat: full CLI wiring, BPE train_dir, utf8 console"
 ```
 
