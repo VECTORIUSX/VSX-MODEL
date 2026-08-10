@@ -80,7 +80,9 @@ void test_tokenizer() {
     CHECK(b2.vocab_size() == bpe.vocab_size());
     std::vector<int> ids2 = b2.encode(corpus);
     CHECK(ids2 == ids);
-    // byte fallback: unknown byte still encodes
-    std::string weird = "a\xff\x00b";
+    // byte fallback: unknown bytes still encode
+    // (build bytes explicitly: "a\xff\x00b" would parse \x00b as ONE hex escape)
+    std::string weird;
+    weird += 'a'; weird += (char)0xFF; weird += (char)0x00; weird += 'b';
     CHECK(bpe.decode(bpe.encode(weird)) == weird);
 }
