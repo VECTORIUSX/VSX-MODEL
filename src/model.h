@@ -22,6 +22,7 @@ public:
     float* grads() { return g_.data(); }
     const std::vector<float>& logits() const { return logits_; }
     int vocab() const { return vocab_; }
+    int max_seq() const { return max_seq_; }
 
     void refresh_mirrors();
     static bool save_ckpt(const std::string& path, const Model& m);
@@ -48,12 +49,13 @@ private:
     int T_ = 0;
     std::vector<float> X_emb_;                    // T*D
     std::vector<std::vector<float>> Xa_;          // (L+1) * T*D
-    std::vector<float> A_, B_, Q_, K_, V_, O_;    // T*D
-    std::vector<float> z1_, z3_, h_, z2_;         // T*D
+    std::vector<std::vector<float>> A_, B_, Q_, K_, V_, O_;   // per-layer T*D (needed by backward)
+    std::vector<std::vector<float>> z1_, z3_, h_, z2_;        // per-layer T*D
     std::vector<float> Xfin_;                     // T*D
     std::vector<float> logits_;                   // T*V
     std::vector<float> P_;                        // L*T*H*T softmax weights
     std::vector<double> scratch_;                 // max_seq scores
+    std::vector<float> oproj_;                    // D, gen hot-loop scratch
     std::vector<float> dh_, dz1_, dz3_, dO_;      // backward scratch, sized dim_ in ctor
     float loss_ = 0.f;
 

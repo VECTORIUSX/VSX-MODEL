@@ -1,6 +1,3 @@
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
 #include "model.h"
 #include "config.h"
 #include "gemm.h"
@@ -61,10 +58,13 @@ Model::Model(int vocab, int dim, int layers, int heads, int max_seq)
 
     // activation buffers sized to max
     Xa_.resize(L + 1);
+    A_.resize(L); B_.resize(L); Q_.resize(L); K_.resize(L); V_.resize(L); O_.resize(L);
+    z1_.resize(L); z3_.resize(L); h_.resize(L); z2_.resize(L);
     P_.resize((size_t)L * max_seq * heads * max_seq);
     scratch_.resize(max_seq);
     kc_.assign((size_t)L * max_seq * dim, 0.f);
     vc_.assign((size_t)L * max_seq * dim, 0.f);
+    oproj_.resize(dim);
     dh_.resize(dim); dz1_.resize(dim); dz3_.resize(dim); dO_.resize(dim);
 }
 
@@ -128,12 +128,12 @@ void Model::attention_forward(int l) {
     int T = T_;
     for (int pos = 0; pos < T; pos++) {
         for (int h = 0; h < heads_; h++) {
-            const float* q = Q_.data() + (size_t)pos * dim_ + h * hd_;
+            const float* q = Q_[l].data() + (size_t)pos * dim_ + h * hd_;
             float* p = P_.data() + (((size_t)l * T + pos) * heads_ + h) * T;
             double* s = scratch_.data();
             double scale = 1.0 / std::sqrt((double)hd_);
             for (int i = 0; i <= pos; i++) {
-                const float* k = K_.data() + (size_t)i * dim_ + h * hd_;
+                const float* k = K_[l].data() + (size_t)i * dim_ + h * hd_;
                 double acc = 0;
                 for (int j = 0; j < hd_; j++) acc += (double)q[j] * k[j];
                 s[i] = acc * scale;
@@ -143,10 +143,10 @@ void Model::attention_forward(int l) {
             double sum = 0;
             for (int i = 0; i <= pos; i++) { s[i] = std::exp(s[i] - mx); sum += s[i]; }
             for (int i = 0; i <= pos; i++) p[i] = (float)(s[i] / sum);
-            float* o = O_.data() + (size_t)pos * dim_ + h * hd_;
+            float* o = O_[l].data() + (size_t)pos * dim_ + h * hd_;
             for (int j = 0; j < hd_; j++) o[j] = 0.f;
             for (int i = 0; i <= pos; i++) {
-                const float* v = V_.data() + (size_t)i * dim_ + h * hd_;
+                const float* v = V_[l].data() + (size_t)i * dim_ + h * hd_;
                 for (int j = 0; j < hd_; j++) o[j] += p[i] * v[j];
             }
         }
@@ -156,22 +156,23 @@ void Model::attention_forward(int l) {
 void Model::ff_forward(int l) {
     int T = T_;
     int D = dim_;
-    z1_.assign((size_t)T * D, 0.f);
-    z3_.assign((size_t)T * D, 0.f);
-    z2_.assign((size_t)T * D, 0.f);
-    gemm(T, D, D, B_.data(), p_.data() + w1_[l].off, z1_.data(), kThreads);
-    gemm(T, D, D, B_.data(), p_.data() + w3_[l].off, z3_.data(), kThreads);
-    h_.resize((size_t)T * D);
-    for (size_t i = 0; i < h_.size(); i++) {
-        float z3v = z3_[i];
+    z1_[l].assign((size_t)T * D, 0.f);
+    z3_[l].assign((size_t)T * D, 0.f);
+    z2_[l].assign((size_t)T * D, 0.f);
+    gemm(T, D, D, B_[l].data(), p_.data() + w1_[l].off, z1_[l].data(), kThreads);
+    gemm(T, D, D, B_[l].data(), p_.data() + w3_[l].off, z3_[l].data(), kThreads);
+    h_[l].resize((size_t)T * D);
+    for (size_t i = 0; i < h_[l].size(); i++) {
+        float z3v = z3_[l][i];
         float sig = 1.0f / (1.0f + std::exp(-z3v));
-        h_[i] = z1_[i] * (z3v * sig);   // SiLU(z3) * z1
+        h_[l][i] = z1_[l][i] * (z3v * sig);   // SiLU(z3) * z1
     }
-    gemm(T, D, D, h_.data(), p_.data() + w2_[l].off, z2_.data(), kThreads);
+    gemm(T, D, D, h_[l].data(), p_.data() + w2_[l].off, z2_[l].data(), kThreads);
 }
 
 void Model::forward_seq(const std::vector<int>& tokens) {
     int T = (int)tokens.size();
+    if (T > max_seq_) T = max_seq_;   // clamp: P_/scratch_/cos_/sin_ are max_seq-sized
     T_ = T;
     int D = dim_, L = layers_;
     X_emb_.resize((size_t)T * D);
@@ -182,29 +183,29 @@ void Model::forward_seq(const std::vector<int>& tokens) {
     Xa_[0].assign(X_emb_.begin(), X_emb_.end());
     for (int l = 0; l < L; l++) {
         // attention sub-block
-        A_.resize((size_t)T * D);
-        rmsnorm_rows(Xa_[l].data(), T, D, p_.data() + na_[l].off, A_.data());
-        Q_.assign((size_t)T * D, 0.f);
-        K_.assign((size_t)T * D, 0.f);
-        V_.assign((size_t)T * D, 0.f);
-        gemm(T, D, D, A_.data(), p_.data() + wq_[l].off, Q_.data(), kThreads);
-        gemm(T, D, D, A_.data(), p_.data() + wk_[l].off, K_.data(), kThreads);
-        gemm(T, D, D, A_.data(), p_.data() + wv_[l].off, V_.data(), kThreads);
+        A_[l].resize((size_t)T * D);
+        rmsnorm_rows(Xa_[l].data(), T, D, p_.data() + na_[l].off, A_[l].data());
+        Q_[l].assign((size_t)T * D, 0.f);
+        K_[l].assign((size_t)T * D, 0.f);
+        V_[l].assign((size_t)T * D, 0.f);
+        gemm(T, D, D, A_[l].data(), p_.data() + wq_[l].off, Q_[l].data(), kThreads);
+        gemm(T, D, D, A_[l].data(), p_.data() + wk_[l].off, K_[l].data(), kThreads);
+        gemm(T, D, D, A_[l].data(), p_.data() + wv_[l].off, V_[l].data(), kThreads);
         for (int i = 0; i < T; i++) {
-            rope_row(Q_.data() + (size_t)i * D, i, Q_.data() + (size_t)i * D);
-            rope_row(K_.data() + (size_t)i * D, i, K_.data() + (size_t)i * D);
+            rope_row(Q_[l].data() + (size_t)i * D, i, Q_[l].data() + (size_t)i * D);
+            rope_row(K_[l].data() + (size_t)i * D, i, K_[l].data() + (size_t)i * D);
         }
-        O_.assign((size_t)T * D, 0.f);
+        O_[l].assign((size_t)T * D, 0.f);
         attention_forward(l);
         Xa_[l + 1].assign((size_t)T * D, 0.f);
-        gemm(T, D, D, O_.data(), p_.data() + wo_[l].off, Xa_[l + 1].data(), kThreads);
+        gemm(T, D, D, O_[l].data(), p_.data() + wo_[l].off, Xa_[l + 1].data(), kThreads);
         for (size_t i = 0; i < Xa_[l + 1].size(); i++) Xa_[l + 1][i] += Xa_[l][i];
 
         // FFN sub-block
-        B_.resize((size_t)T * D);
-        rmsnorm_rows(Xa_[l + 1].data(), T, D, p_.data() + nf_[l].off, B_.data());
+        B_[l].resize((size_t)T * D);
+        rmsnorm_rows(Xa_[l + 1].data(), T, D, p_.data() + nf_[l].off, B_[l].data());
         ff_forward(l);
-        for (size_t i = 0; i < Xa_[l + 1].size(); i++) Xa_[l + 1][i] += z2_[i];
+        for (size_t i = 0; i < Xa_[l + 1].size(); i++) Xa_[l + 1][i] += z2_[l][i];
     }
 
     // final norm + head
@@ -235,6 +236,7 @@ int Model::gen_token(const std::vector<int>& context, uint64_t& rng) {
     int D = dim_, L = layers_;
     int start = gpos_;
     int len = (int)context.size();
+    if (len > max_seq_) len = max_seq_;   // clamp: kc_/vc_/cos_/sin_ are max_seq-sized
     std::vector<float> x(D), a(D), q(D), k(D), v(D), o(D), b(D);
     std::vector<float> z1(D), z3(D), h(D), z2(D), xf(D);
 
@@ -288,9 +290,9 @@ int Model::gen_token(const std::vector<int>& context, uint64_t& rng) {
                 }
             }
             // residual + O projection
-            std::vector<float> oproj(D, 0.f);
-            gemm(1, D, D, o.data(), p_.data() + wo_[l].off, oproj.data(), 1);
-            for (int j = 0; j < D; j++) x[j] += oproj[j];
+            oproj_.assign((size_t)D, 0.f);
+            gemm(1, D, D, o.data(), p_.data() + wo_[l].off, oproj_.data(), 1);
+            for (int j = 0; j < D; j++) x[j] += oproj_[j];
             // FFN
             m = 0;
             for (int j = 0; j < D; j++) m += (double)x[j] * x[j];
@@ -391,8 +393,13 @@ bool Model::load_ckpt(const std::string& path, Model& m) {
     f.read((char*)&L, 4);
     f.read((char*)&H, 4);
     f.read((char*)&S, 4);
+    if (!f) return false;
+    if (v <= 0 || d <= 0 || L <= 0 || H <= 0 || S <= 0) return false;
+    if (v > 1000000 || d > 100000 || L > 10000 || H > 10000 || S > 1000000) return false;
+    if (d % H != 0) return false;   // hd_ = d/H must divide evenly
     size_t n;
     f.read((char*)&n, 8);
+    if (!f) return false;
     Model loaded(v, d, L, H, S);
     if (loaded.nparams() != n) return false;
     std::vector<uint16_t> halfs(n);
