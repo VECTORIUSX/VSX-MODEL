@@ -78,7 +78,7 @@ build.bat        MSVC build script (auto-detects VS via vswhere)
 
 ## CI / Releases
 
-Pushing to `main` or `feat/vsx-engine` triggers a CI build and test run on GitHub Actions (windows-latest, MSVC).
+Pushing to `main` triggers a CI build and test run on GitHub Actions (windows-latest, MSVC).
 
 To cut a release:
 
