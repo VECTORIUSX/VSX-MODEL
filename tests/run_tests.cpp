@@ -5,6 +5,7 @@
 #include "../src/config.h"
 #include "../src/tokenizer.h"
 #include "../src/model.h"
+#include "../src/trainer.h"
 
 using namespace vsx;
 
@@ -12,6 +13,8 @@ void test_tensor();
 void test_gemm();
 void test_tokenizer();
 void test_model();
+void test_gradient();
+void test_overfit();
 
 void run_all_tests() {
     std::printf("test suite started\n");
@@ -19,6 +22,8 @@ void run_all_tests() {
     test_gemm();
     test_tokenizer();
     test_model();
+    test_gradient();
+    test_overfit();
 }
 
 void test_tensor() {
@@ -116,4 +121,54 @@ void test_model() {
     CHECK(vsx::Model::load_ckpt("tests/fixture.wts", m2));
     for (size_t i = 0; i < m.nparams(); i++)
         CHECK_NEAR(m.params()[i], m2.params()[i], 2e-2);   // FP16 tolerance
+}
+
+void test_gradient() {
+    uint64_t seed = 5;
+    vsx::Model m(32, 16, 1, 4, 16);          // tiny model for finite-difference check
+    m.init_rand(seed);
+    std::vector<int> toks;
+    for (int i = 0; i < 8; i++) toks.push_back((int)((seed * 13 + i * 3) % 32));
+    m.forward_seq(toks);
+    m.backward_seq(toks);
+    // finite-difference check on a sample of params
+    uint64_t s2 = 99;
+    float h = 1e-3f;
+    int checked = 0;
+    for (int trial = 0; trial < 10 && checked < 10; trial++) {
+        size_t idx = (size_t)((s2 = s2 * 6364136223846793005ULL + 1) >> 33) % m.nparams();
+        float p0 = m.params()[idx];
+        m.params()[idx] = p0 + h;
+        m.refresh_mirrors();   // forward head reads the wteT_ mirror; keep it in sync with p_
+        m.forward_seq(toks);
+        double lp = m.loss();
+        m.params()[idx] = p0 - h;
+        m.refresh_mirrors();
+        m.forward_seq(toks);
+        double lm = m.loss();
+        m.params()[idx] = p0;
+        double numeric = (lp - lm) / (2.0 * h);
+        double analytic = m.grads()[idx];
+        double denom = std::max(std::abs(numeric), 1e-4);
+        CHECK_NEAR(analytic / denom, numeric / denom, 0.25);
+        checked++;
+    }
+}
+
+void test_overfit() {
+    uint64_t seed = 11;
+    vsx::Model m(32, 32, 1, 4, 32);
+    m.init_rand(seed);
+    // patterned corpus: repeated cycle so the model can memorize it
+    std::vector<int> toks;
+    for (int i = 0; i < 512; i++) toks.push_back((i % 7) * 3 % 32);
+    vsx::Dataset ds;
+    ds.build(toks, 16, seed);
+    vsx::Trainer tr(m, 1e-2, 1e-4);
+    float loss0 = -1.f;
+    m.forward_seq(std::vector<int>(toks.begin(), toks.begin() + 16));
+    loss0 = m.loss();
+    tr.run(ds, 300, 16, 1000000);          // no checkpoint spam in tests
+    m.forward_seq(std::vector<int>(toks.begin(), toks.begin() + 16));
+    CHECK(m.loss() < loss0 * 0.5f);
 }

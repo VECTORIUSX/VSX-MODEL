@@ -229,6 +229,171 @@ void Model::forward_seq(const std::vector<int>& tokens) {
     loss_ = n > 0 ? (float)(total / n) : 0.f;
 }
 
+static void rmsnorm_backward(const float* x, const float* w, const float* dy,
+                             int D, float* dx, float* dw) {
+    double m = 0;
+    for (int j = 0; j < D; j++) m += (double)x[j] * x[j];
+    m /= D;
+    double r = 1.0 / std::sqrt(m + (double)kEps);
+    double s = 0;
+    for (int j = 0; j < D; j++) s += (double)x[j] * w[j] * dy[j];
+    double dlm = -0.5 * r * r * r * s;
+    for (int j = 0; j < D; j++) {
+        dx[j] = (float)(w[j] * r * dy[j] + dlm * (2.0 * x[j] / D));
+        dw[j] += (float)(x[j] * r * dy[j]);
+    }
+}
+
+void Model::backward_seq(const std::vector<int>& tokens) {
+    int T = T_, D = dim_, L = layers_, V = vocab_;
+    (void)tokens;
+    std::fill(g_.begin(), g_.end(), 0.f);
+
+    // transient per-position K/V grads (complete when their position is processed)
+    std::vector<float> dK((size_t)L * max_seq_ * D, 0.f);
+    std::vector<float> dV((size_t)L * max_seq_ * D, 0.f);
+
+    // softmax - onehot gradients for all positions
+    std::vector<float> dlogits((size_t)T * V, 0.f);
+    for (int i = 0; i < T; i++) {
+        const float* row = logits_.data() + (size_t)i * V;
+        float* drow = dlogits.data() + (size_t)i * V;
+        if (i + 1 >= T) continue;               // last position has no target
+        double mx = row[0];
+        for (int j = 1; j < V; j++) if (row[j] > mx) mx = row[j];
+        double sum = 0;
+        for (int j = 0; j < V; j++) { drow[j] = (float)std::exp((double)row[j] - mx); sum += drow[j]; }
+        for (int j = 0; j < V; j++) drow[j] = (float)(drow[j] / sum);
+        drow[tokens[i + 1]] -= 1.0f;
+    }
+    int npos = T > 1 ? T - 1 : 0;
+    if (npos > 0) {
+        float inv_n = 1.0f / (float)npos;   // forward loss is the mean over T-1 targets
+        for (size_t i = 0; i < dlogits.size(); i++) dlogits[i] *= inv_n;
+    }
+
+    // head: dXfin = dlogits @ Wte ; dWte += dlogits^T @ Xfin
+    std::vector<float> dlogitsT((size_t)V * T, 0.f);
+    for (int i = 0; i < T; i++)
+        for (int j = 0; j < V; j++)
+            dlogitsT[(size_t)j * T + i] = dlogits[(size_t)i * V + j];
+    std::vector<float> dXfin((size_t)T * D, 0.f);
+    gemm(T, D, V, dlogits.data(), p_.data() + wte_.off, dXfin.data(), kThreads);
+    gemm(V, D, T, dlogitsT.data(), Xfin_.data(), g_.data() + wte_.off, kThreads);
+
+    std::vector<float> dx(D), dxffn(D), dXmid(D), dxatt(D);
+    std::vector<float> da(D), dq(D), dk(D), dv(D), db(D);
+    std::vector<float> dqu(D), dku(D), dvv(D);
+
+    for (int pos = T - 1; pos >= 0; pos--) {
+        rmsnorm_backward(Xa_[L].data() + (size_t)pos * D, p_.data() + nfinal_.off,
+                         dXfin.data() + (size_t)pos * D, D, dx.data(), g_.data() + nfinal_.off);
+        for (int l = L - 1; l >= 0; l--) {
+            // ---- FFN ----
+            const float* hv = h_[l].data() + (size_t)pos * D;
+            for (int j = 0; j < D; j++)
+                for (int i = 0; i < D; i++)
+                    g_[w2_[l].off + (size_t)j * D + i] += hv[j] * dx[i];
+            for (int j = 0; j < D; j++) {
+                double acc = 0;
+                for (int i = 0; i < D; i++)
+                    acc += (double)dx[i] * p_[w2_[l].off + (size_t)i * D + j];
+                dh_[j] = (float)acc;
+            }
+            const float* z1v = z1_[l].data() + (size_t)pos * D;
+            const float* z3v = z3_[l].data() + (size_t)pos * D;
+            const float* bv = B_[l].data() + (size_t)pos * D;
+            for (int j = 0; j < D; j++) {
+                float z3 = z3v[j];
+                float sig = 1.0f / (1.0f + std::exp(-z3));
+                dz1_[j] = dh_[j] * (z3 * sig);
+                dz3_[j] = dh_[j] * z1v[j] * (sig * (1.0f + z3 * (1.0f - sig)));
+            }
+            for (int i = 0; i < D; i++) {
+                for (int j = 0; j < D; j++) {
+                    g_[w1_[l].off + (size_t)i * D + j] += bv[i] * dz1_[j];
+                    g_[w3_[l].off + (size_t)i * D + j] += bv[i] * dz3_[j];
+                }
+            }
+            for (int j = 0; j < D; j++) {
+                double acc = 0;
+                for (int i = 0; i < D; i++)
+                    acc += (double)dz1_[i] * p_[w1_[l].off + (size_t)i * D + j]
+                         + (double)dz3_[i] * p_[w3_[l].off + (size_t)i * D + j];
+                db[j] = (float)acc;
+            }
+            rmsnorm_backward(Xa_[l + 1].data() + (size_t)pos * D, p_.data() + nf_[l].off,
+                             db.data(), D, dxffn.data(), g_.data() + nf_[l].off);
+            for (int j = 0; j < D; j++) dXmid[j] = dx[j] + dxffn[j];
+
+            // ---- Attention ----
+            const float* ov = O_[l].data() + (size_t)pos * D;
+            for (int i = 0; i < D; i++)
+                for (int j = 0; j < D; j++)
+                    g_[wo_[l].off + (size_t)i * D + j] += ov[i] * dXmid[j];
+            for (int j = 0; j < D; j++) {
+                double acc = 0;
+                for (int i = 0; i < D; i++)
+                    acc += (double)dXmid[i] * p_[wo_[l].off + (size_t)i * D + j];
+                dO_[j] = (float)acc;
+            }
+            double scale = 1.0 / std::sqrt((double)hd_);
+            for (int h = 0; h < heads_; h++) {
+                const float* dOh = dO_.data() + h * hd_;
+                const float* P = P_.data() + (((size_t)l * T + pos) * heads_ + h) * T;
+                std::vector<double> dP(pos + 1), ds(pos + 1);
+                double dotPP = 0;
+                for (int i = 0; i <= pos; i++) {
+                    const float* v = V_[l].data() + (size_t)i * D + h * hd_;
+                    double acc = 0;
+                    for (int j = 0; j < hd_; j++) acc += (double)dOh[j] * v[j];
+                    dP[i] = acc;
+                    dotPP += (double)P[i] * acc;
+                }
+                for (int i = 0; i <= pos; i++) ds[i] = (double)P[i] * (dP[i] - dotPP);
+                const float* q = Q_[l].data() + (size_t)pos * D + h * hd_;
+                std::vector<double> dQ(hd_, 0.0);
+                for (int i = 0; i <= pos; i++) {
+                    const float* k = K_[l].data() + (size_t)i * D + h * hd_;
+                    float* dki = dK.data() + ((size_t)l * max_seq_ + i) * D + h * hd_;
+                    float* dvi = dV.data() + ((size_t)l * max_seq_ + i) * D + h * hd_;
+                    for (int j = 0; j < hd_; j++) {
+                        dQ[j] += ds[i] * k[j];
+                        dki[j] += (float)(ds[i] * q[j] * scale);
+                        dvi[j] += (float)(P[i] * dOh[j]);
+                    }
+                }
+                for (int j = 0; j < hd_; j++) dq[h * hd_ + j] = (float)(dQ[j] * scale);
+            }
+            rope_row_back(dq.data(), pos, dqu.data());
+            rope_row_back(dK.data() + ((size_t)l * max_seq_ + pos) * D, pos, dku.data());
+            std::copy_n(dV.data() + ((size_t)l * max_seq_ + pos) * D, D, dvv.data());
+            const float* av = A_[l].data() + (size_t)pos * D;
+            for (int i = 0; i < D; i++)
+                for (int j = 0; j < D; j++) {
+                    g_[wq_[l].off + (size_t)i * D + j] += av[i] * dqu[j];
+                    g_[wk_[l].off + (size_t)i * D + j] += av[i] * dku[j];
+                    g_[wv_[l].off + (size_t)i * D + j] += av[i] * dvv[j];
+                }
+            for (int j = 0; j < D; j++) {
+                double aq = 0, ak = 0, avv = 0;
+                for (int i = 0; i < D; i++) {
+                    aq += (double)dqu[i] * p_[wq_[l].off + (size_t)i * D + j];
+                    ak += (double)dku[i] * p_[wk_[l].off + (size_t)i * D + j];
+                    avv += (double)dvv[i] * p_[wv_[l].off + (size_t)i * D + j];
+                }
+                da[j] = (float)(aq + ak + avv);
+            }
+            rmsnorm_backward(Xa_[l].data() + (size_t)pos * D, p_.data() + na_[l].off,
+                             da.data(), D, dxatt.data(), g_.data() + na_[l].off);
+            for (int j = 0; j < D; j++) dx[j] = dXmid[j] + dxatt[j];
+        }
+        // embedding grads
+        float* we = g_.data() + wte_.off;
+        for (int j = 0; j < D; j++) we[(size_t)tokens[pos] * D + j] += dx[j];
+    }
+}
+
 void Model::reset_gen_cache() { gpos_ = 0; gctx_.clear(); }
 
 int Model::gen_token(const std::vector<int>& context, uint64_t& rng) {
