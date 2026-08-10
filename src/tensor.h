@@ -1,4 +1,5 @@
 #pragma once
+#include <algorithm>
 #include <cassert>
 #include <cstdint>
 #include <vector>
@@ -25,6 +26,8 @@ inline void fill_rand(Tensor& t, float scale, uint64_t& seed) {
     for (float& v : t.d) v = (float)(xorshift64(seed) >> 40) * 2.0f / 16777216.0f - 1.0f * scale;
 }
 
+// Scalar correctness oracle used by tests to validate the SIMD GEMM kernel.
+// Accumulates C += A*B: the caller MUST zero C first.
 inline void matmul(const Tensor& A, const Tensor& B, Tensor& C) {
     assert(A.cols == B.rows);
     assert(C.rows == A.rows && C.cols == B.cols);
