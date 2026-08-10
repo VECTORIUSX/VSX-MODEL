@@ -3,16 +3,19 @@
 #include "../src/tensor.h"
 #include "../src/gemm.h"
 #include "../src/config.h"
+#include "../src/tokenizer.h"
 
 using namespace vsx;
 
 void test_tensor();
 void test_gemm();
+void test_tokenizer();
 
 void run_all_tests() {
     std::printf("test suite started\n");
     test_tensor();
     test_gemm();
+    test_tokenizer();
 }
 
 void test_tensor() {
@@ -61,4 +64,23 @@ void test_gemm() {
     check_case(5, 8, 8, vsx::kThreads);      // threads > M
     check_case(16, 16, 13, vsx::kThreads);   // K%8!=0
     check_case(96, 256, 256, 1);             // single-threaded path
+}
+
+void test_tokenizer() {
+    vsx::BPE bpe;
+    std::string corpus = "the quick brown fox jumps over the lazy dog the end the";
+    bpe.train_file("tests/fixture.txt", 320);
+    // round-trip encode/decode must reproduce exact bytes
+    std::vector<int> ids = bpe.encode(corpus);
+    CHECK(bpe.decode(ids) == corpus);
+    // save/load round-trip
+    bpe.save("tests/fixture.vocab");
+    vsx::BPE b2;
+    CHECK(b2.load("tests/fixture.vocab"));
+    CHECK(b2.vocab_size() == bpe.vocab_size());
+    std::vector<int> ids2 = b2.encode(corpus);
+    CHECK(ids2 == ids);
+    // byte fallback: unknown byte still encodes
+    std::string weird = "a\xff\x00b";
+    CHECK(bpe.decode(bpe.encode(weird)) == weird);
 }
