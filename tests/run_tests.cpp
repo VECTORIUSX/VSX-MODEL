@@ -4,18 +4,21 @@
 #include "../src/gemm.h"
 #include "../src/config.h"
 #include "../src/tokenizer.h"
+#include "../src/model.h"
 
 using namespace vsx;
 
 void test_tensor();
 void test_gemm();
 void test_tokenizer();
+void test_model();
 
 void run_all_tests() {
     std::printf("test suite started\n");
     test_tensor();
     test_gemm();
     test_tokenizer();
+    test_model();
 }
 
 void test_tensor() {
@@ -85,4 +88,32 @@ void test_tokenizer() {
     std::string weird;
     weird += 'a'; weird += (char)0xFF; weird += (char)0x00; weird += 'b';
     CHECK(bpe.decode(bpe.encode(weird)) == weird);
+}
+
+void test_model() {
+    uint64_t seed = 1;
+    vsx::Model m(64, 64, 2, 4, 64);     // tiny: vocab=64, dim=64, 2 layers
+    m.init_rand(seed);
+    std::vector<int> toks;
+    for (int i = 0; i < 32; i++) toks.push_back((int)(seed * 31 + i * 7) % 64);
+    m.forward_seq(toks);
+    // random init => cross-entropy near ln(vocab)
+    double lnv = std::log(64.0);
+    CHECK_NEAR(m.loss(), lnv, 0.5);
+    // deterministic
+    m.forward_seq(toks);
+    CHECK_NEAR(m.loss(), lnv, 0.5);
+    // logits shape
+    CHECK((int)m.logits().size() == 32 * 64);
+    // generation returns valid token
+    uint64_t rng2 = 2;
+    m.reset_gen_cache();
+    int t = m.gen_token(toks, rng2);
+    CHECK(t >= 0 && t < 64);
+    // checkpoint round-trip
+    CHECK(vsx::Model::save_ckpt("tests/fixture.wts", m));
+    vsx::Model m2(64, 64, 2, 4, 64);
+    CHECK(vsx::Model::load_ckpt("tests/fixture.wts", m2));
+    for (size_t i = 0; i < m.nparams(); i++)
+        CHECK_NEAR(m.params()[i], m2.params()[i], 2e-2);   // FP16 tolerance
 }
