@@ -11,7 +11,7 @@ public:
 
     void init_rand(uint64_t& seed);
     void forward_seq(const std::vector<int>& tokens);
-    float loss() const { return loss_; }
+    double loss() const { return loss_; }
     void backward_seq(const std::vector<int>& tokens);
 
     int gen_token(const std::vector<int>& context, uint64_t& rng);
@@ -57,7 +57,7 @@ private:
     std::vector<double> scratch_;                 // max_seq scores
     std::vector<float> oproj_;                    // D, gen hot-loop scratch
     std::vector<float> dh_, dz1_, dz3_, dO_;      // backward scratch, sized dim_ in ctor
-    float loss_ = 0.f;
+    double loss_ = 0.0;
 
     // generation KV cache: L*max_seq*D, gpos_ = next position
     std::vector<float> kc_, vc_;

@@ -191,10 +191,13 @@ void Model::forward_seq(const std::vector<int>& tokens) {
         gemm(T, D, D, A_[l].data(), p_.data() + wq_[l].off, Q_[l].data(), kThreads);
         gemm(T, D, D, A_[l].data(), p_.data() + wk_[l].off, K_[l].data(), kThreads);
         gemm(T, D, D, A_[l].data(), p_.data() + wv_[l].off, V_[l].data(), kThreads);
-        for (int i = 0; i < T; i++) {
-            rope_row(Q_[l].data() + (size_t)i * D, i, Q_[l].data() + (size_t)i * D);
-            rope_row(K_[l].data() + (size_t)i * D, i, K_[l].data() + (size_t)i * D);
-        }
+        for (int i = 0; i < T; i++)
+            for (int hh = 0; hh < heads_; hh++) {
+                float* qp = Q_[l].data() + (size_t)i * D + hh * hd_;
+                float* kp = K_[l].data() + (size_t)i * D + hh * hd_;
+                rope_row(qp, i, qp);
+                rope_row(kp, i, kp);
+            }
         O_[l].assign((size_t)T * D, 0.f);
         attention_forward(l);
         Xa_[l + 1].assign((size_t)T * D, 0.f);
@@ -226,7 +229,7 @@ void Model::forward_seq(const std::vector<int>& tokens) {
         double lse = mx + std::log(sum);
         total += lse - (double)row[tokens[i + 1]];
     }
-    loss_ = n > 0 ? (float)(total / n) : 0.f;
+    loss_ = n > 0 ? (total / n) : 0.0;
 }
 
 static void rmsnorm_backward(const float* x, const float* w, const float* dy,
@@ -283,7 +286,7 @@ void Model::backward_seq(const std::vector<int>& tokens) {
 
     std::vector<float> dx(D), dxffn(D), dXmid(D), dxatt(D);
     std::vector<float> da(D), dq(D), dk(D), dv(D), db(D);
-    std::vector<float> dqu(D), dku(D), dvv(D);
+    std::vector<float> dqu(D), dku(D), dvv(D), dyres(D);
 
     for (int pos = T - 1; pos >= 0; pos--) {
         rmsnorm_backward(Xa_[L].data() + (size_t)pos * D, p_.data() + nfinal_.off,
@@ -294,11 +297,11 @@ void Model::backward_seq(const std::vector<int>& tokens) {
             for (int j = 0; j < D; j++)
                 for (int i = 0; i < D; i++)
                     g_[w2_[l].off + (size_t)j * D + i] += hv[j] * dx[i];
-            for (int j = 0; j < D; j++) {
+            for (int i = 0; i < D; i++) {
                 double acc = 0;
-                for (int i = 0; i < D; i++)
-                    acc += (double)dx[i] * p_[w2_[l].off + (size_t)i * D + j];
-                dh_[j] = (float)acc;
+                for (int j = 0; j < D; j++)
+                    acc += (double)dx[j] * p_[w2_[l].off + (size_t)i * D + j];
+                dh_[i] = (float)acc;
             }
             const float* z1v = z1_[l].data() + (size_t)pos * D;
             const float* z3v = z3_[l].data() + (size_t)pos * D;
@@ -315,14 +318,23 @@ void Model::backward_seq(const std::vector<int>& tokens) {
                     g_[w3_[l].off + (size_t)i * D + j] += bv[i] * dz3_[j];
                 }
             }
-            for (int j = 0; j < D; j++) {
+            for (int i = 0; i < D; i++) {
                 double acc = 0;
-                for (int i = 0; i < D; i++)
-                    acc += (double)dz1_[i] * p_[w1_[l].off + (size_t)i * D + j]
-                         + (double)dz3_[i] * p_[w3_[l].off + (size_t)i * D + j];
-                db[j] = (float)acc;
+                for (int j = 0; j < D; j++)
+                    acc += (double)dz1_[j] * p_[w1_[l].off + (size_t)i * D + j]
+                         + (double)dz3_[j] * p_[w3_[l].off + (size_t)i * D + j];
+                db[i] = (float)acc;
             }
-            rmsnorm_backward(Xa_[l + 1].data() + (size_t)pos * D, p_.data() + nf_[l].off,
+            // forward_seq runs the FFN norm on Y = Xa[l+1] - z2[l] and only afterwards
+            // adds z2 into Xa[l+1], so the stored activation is Y + z2. Reconstruct Y
+            // here: passing Xa[l+1] directly corrupts m, r and s, and with them every
+            // gradient below this point.
+            {
+                const float* xa = Xa_[l + 1].data() + (size_t)pos * D;
+                const float* zz = z2_[l].data() + (size_t)pos * D;
+                for (int j = 0; j < D; j++) dyres[j] = xa[j] - zz[j];
+            }
+            rmsnorm_backward(dyres.data(), p_.data() + nf_[l].off,
                              db.data(), D, dxffn.data(), g_.data() + nf_[l].off);
             for (int j = 0; j < D; j++) dXmid[j] = dx[j] + dxffn[j];
 
@@ -331,11 +343,11 @@ void Model::backward_seq(const std::vector<int>& tokens) {
             for (int i = 0; i < D; i++)
                 for (int j = 0; j < D; j++)
                     g_[wo_[l].off + (size_t)i * D + j] += ov[i] * dXmid[j];
-            for (int j = 0; j < D; j++) {
+            for (int i = 0; i < D; i++) {
                 double acc = 0;
-                for (int i = 0; i < D; i++)
-                    acc += (double)dXmid[i] * p_[wo_[l].off + (size_t)i * D + j];
-                dO_[j] = (float)acc;
+                for (int j = 0; j < D; j++)
+                    acc += (double)dXmid[j] * p_[wo_[l].off + (size_t)i * D + j];
+                dO_[i] = (float)acc;
             }
             double scale = 1.0 / std::sqrt((double)hd_);
             for (int h = 0; h < heads_; h++) {
@@ -365,8 +377,11 @@ void Model::backward_seq(const std::vector<int>& tokens) {
                 }
                 for (int j = 0; j < hd_; j++) dq[h * hd_ + j] = (float)(dQ[j] * scale);
             }
-            rope_row_back(dq.data(), pos, dqu.data());
-            rope_row_back(dK.data() + ((size_t)l * max_seq_ + pos) * D, pos, dku.data());
+            for (int hh = 0; hh < heads_; hh++) {
+                rope_row_back(dq.data() + hh * hd_, pos, dqu.data() + hh * hd_);
+                rope_row_back(dK.data() + ((size_t)l * max_seq_ + pos) * D + hh * hd_,
+                              pos, dku.data() + hh * hd_);
+            }
             std::copy_n(dV.data() + ((size_t)l * max_seq_ + pos) * D, D, dvv.data());
             const float* av = A_[l].data() + (size_t)pos * D;
             for (int i = 0; i < D; i++)
@@ -375,14 +390,14 @@ void Model::backward_seq(const std::vector<int>& tokens) {
                     g_[wk_[l].off + (size_t)i * D + j] += av[i] * dku[j];
                     g_[wv_[l].off + (size_t)i * D + j] += av[i] * dvv[j];
                 }
-            for (int j = 0; j < D; j++) {
-                double aq = 0, ak = 0, avv = 0;
-                for (int i = 0; i < D; i++) {
-                    aq += (double)dqu[i] * p_[wq_[l].off + (size_t)i * D + j];
-                    ak += (double)dku[i] * p_[wk_[l].off + (size_t)i * D + j];
-                    avv += (double)dvv[i] * p_[wv_[l].off + (size_t)i * D + j];
+            for (int i = 0; i < D; i++) {
+                double acc = 0;
+                for (int j = 0; j < D; j++) {
+                    acc += (double)dqu[j] * p_[wq_[l].off + (size_t)i * D + j];
+                    acc += (double)dku[j] * p_[wk_[l].off + (size_t)i * D + j];
+                    acc += (double)dvv[j] * p_[wv_[l].off + (size_t)i * D + j];
                 }
-                da[j] = (float)(aq + ak + avv);
+                da[i] = (float)acc;
             }
             rmsnorm_backward(Xa_[l].data() + (size_t)pos * D, p_.data() + na_[l].off,
                              da.data(), D, dxatt.data(), g_.data() + na_[l].off);
@@ -422,8 +437,10 @@ int Model::gen_token(const std::vector<int>& context, uint64_t& rng) {
             gemm(1, D, D, a.data(), p_.data() + wq_[l].off, q.data(), 1);
             gemm(1, D, D, a.data(), p_.data() + wk_[l].off, k.data(), 1);
             gemm(1, D, D, a.data(), p_.data() + wv_[l].off, v.data(), 1);
-            rope_row(q.data(), pos, q.data());
-            rope_row(k.data(), pos, k.data());
+            for (int hh = 0; hh < heads_; hh++) {
+                rope_row(q.data() + hh * hd_, pos, q.data() + hh * hd_);
+                rope_row(k.data() + hh * hd_, pos, k.data() + hh * hd_);
+            }
             // cache K/V
             float* kc = kc_.data() + ((size_t)l * max_seq_ + pos) * D;
             float* vc = vc_.data() + ((size_t)l * max_seq_ + pos) * D;
