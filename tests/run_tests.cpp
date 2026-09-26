@@ -6,6 +6,7 @@
 #include "../src/tokenizer.h"
 #include "../src/model.h"
 #include "../src/trainer.h"
+#include "oracle.hpp"
 
 using namespace vsx;
 
@@ -23,6 +24,7 @@ void run_all_tests() {
     test_tokenizer();
     test_model();
     test_gradient();
+    test_gradient_deep();
     test_overfit();
 }
 
