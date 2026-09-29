@@ -25,6 +25,11 @@ jobs:
       - name: Unit tests
         run: .\vsx_tests.exe
 
+      - name: Unit tests (double-precision gradient oracle)
+        env:
+          VSX_DEEP_GRAD: '1'
+        run: .\vsx_tests.exe
+
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:

@@ -18,9 +18,9 @@ public:
     const std::string& token_str(int id) const { return tok_str_[id]; }
 
 private:
-    std::vector<std::string> tok_str_;           // id -> token bytes
-    std::vector<Merge> merges_;                  // id-256 -> (a, b)
-    std::unordered_map<int, int> merge_rank_;    // (a<<16)|b -> rank
+    std::vector<std::string> tok_str_;
+    std::vector<Merge> merges_;
+    std::unordered_map<int, int> merge_rank_;
 };
 
-}  // namespace vsx
+}

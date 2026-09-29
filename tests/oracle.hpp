@@ -1,28 +1,4 @@
 #pragma once
-// Double-precision reference forward used to validate Model::backward_seq.
-//
-// The float32 finite-difference sweep in run_tests.cpp has a hard noise floor of
-// roughly 2e-4, because the model's forward runs in float32 and the softmax
-// backward (ds = P*(dP - dotPP)) subtracts near-equal quantities. Defects confined
-// to small gradients are therefore invisible to it. This reference recomputes the
-// same function in double, so central differences at h=1e-6 are accurate to ~1e-9
-// and every parameter becomes checkable.
-//
-// Enabled with VSX_DEEP_GRAD=1 so an ordinary build stays fast:
-//
-//   set VSX_DEEP_GRAD=1 && vsx_tests.exe
-//
-// It catches gross gradient defects: transposed matmuls and dropped residual paths,
-// where the error is one to three orders of magnitude (verified by reverting each fix
-// and confirming the sweep and the oracle both fail).
-//
-// What it cannot catch, and neither can anything else short of a double-precision
-// forward: defects confined to the attention Q/K projection gradients. Those
-// gradients are ~1e-5 while the float32 forward's own error on them is ~1.6e-5, so
-// the signal and the noise are the same size. The FFN-residual class is likewise
-// real but numerically small (~1% on the affected norm weights). Making these
-// verifiable would require the forward itself to run in double, which the
-// production path deliberately does not do.
 #include "test_util.hpp"
 #include "../src/config.h"
 #include "../src/model.h"
@@ -164,7 +140,7 @@ struct Ref {
     }
 };
 
-}  // namespace oracle
+}
 
 inline void test_gradient_deep() {
     const char* on = std::getenv("VSX_DEEP_GRAD");
@@ -191,11 +167,6 @@ inline void test_gradient_deep() {
     for (size_t i = 0; i < m.nparams(); i++) r.p[i] = (double)m.params()[i];
 
     const double h = 1e-6;
-    // The analytic gradient is built from float32 activations, so its error scales
-    // with the size of the gradients in the model, not with the individual parameter.
-    // Budget = relative term on this parameter + a noise allowance proportional to the
-    // largest gradient present. Measured worst excess on correct code is 0 at 0.5%;
-    // 0.02% of the largest gradient is the measured float32 floor.
     double gmax = 0.0;
     for (size_t i = 0; i < ag.size(); i++) gmax = std::max(gmax, std::abs(ag[i]));
     const double kRtol = 1e-3, kNoiseRel = 5e-3;

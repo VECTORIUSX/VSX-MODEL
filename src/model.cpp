@@ -22,7 +22,6 @@ Model::Model(int vocab, int dim, int layers, int heads, int max_seq)
     : vocab_(vocab), dim_(dim), layers_(layers), heads_(heads),
       hd_(dim / heads), max_seq_(max_seq) {
     int L = layers_;
-    // layout
     size_t off = 0;
     wte_ = {off, vocab_, dim_}; off += (size_t)vocab_ * dim;
     wq_.resize(L); wk_.resize(L); wv_.resize(L); wo_.resize(L);
@@ -44,7 +43,6 @@ Model::Model(int vocab, int dim, int layers, int heads, int max_seq)
     g_.assign(off, 0.f);
     wteT_.assign((size_t)dim * vocab, 0.f);
 
-    // rope tables for max_seq positions, hd/2 pairs
     int half = hd_ / 2;
     cos_.resize((size_t)max_seq * half);
     sin_.resize((size_t)max_seq * half);
@@ -56,7 +54,6 @@ Model::Model(int vocab, int dim, int layers, int heads, int max_seq)
         }
     }
 
-    // activation buffers sized to max
     Xa_.resize(L + 1);
     A_.resize(L); B_.resize(L); Q_.resize(L); K_.resize(L); V_.resize(L); O_.resize(L);
     z1_.resize(L); z3_.resize(L); h_.resize(L); z2_.resize(L);
@@ -69,7 +66,6 @@ Model::Model(int vocab, int dim, int layers, int heads, int max_seq)
 }
 
 void Model::init_rand(uint64_t& seed) {
-    // Box-Muller, stddev 0.02
     for (auto& v : p_) {
         double u1 = (double)(seed = seed * 6364136223846793005ULL + 1) / 18446744073709551616.0 + 1e-12;
         double u2 = (double)(seed = seed * 6364136223846793005ULL + 1) / 18446744073709551616.0;
@@ -165,14 +161,14 @@ void Model::ff_forward(int l) {
     for (size_t i = 0; i < h_[l].size(); i++) {
         float z3v = z3_[l][i];
         float sig = 1.0f / (1.0f + std::exp(-z3v));
-        h_[l][i] = z1_[l][i] * (z3v * sig);   // SiLU(z3) * z1
+        h_[l][i] = z1_[l][i] * (z3v * sig);
     }
     gemm(T, D, D, h_[l].data(), p_.data() + w2_[l].off, z2_[l].data(), kThreads);
 }
 
 void Model::forward_seq(const std::vector<int>& tokens) {
     int T = (int)tokens.size();
-    if (T > max_seq_) T = max_seq_;   // clamp: P_/scratch_/cos_/sin_ are max_seq-sized
+    if (T > max_seq_) T = max_seq_;
     T_ = T;
     int D = dim_, L = layers_;
     X_emb_.resize((size_t)T * D);
@@ -182,7 +178,6 @@ void Model::forward_seq(const std::vector<int>& tokens) {
 
     Xa_[0].assign(X_emb_.begin(), X_emb_.end());
     for (int l = 0; l < L; l++) {
-        // attention sub-block
         A_[l].resize((size_t)T * D);
         rmsnorm_rows(Xa_[l].data(), T, D, p_.data() + na_[l].off, A_[l].data());
         Q_[l].assign((size_t)T * D, 0.f);
@@ -204,20 +199,17 @@ void Model::forward_seq(const std::vector<int>& tokens) {
         gemm(T, D, D, O_[l].data(), p_.data() + wo_[l].off, Xa_[l + 1].data(), kThreads);
         for (size_t i = 0; i < Xa_[l + 1].size(); i++) Xa_[l + 1][i] += Xa_[l][i];
 
-        // FFN sub-block
         B_[l].resize((size_t)T * D);
         rmsnorm_rows(Xa_[l + 1].data(), T, D, p_.data() + nf_[l].off, B_[l].data());
         ff_forward(l);
         for (size_t i = 0; i < Xa_[l + 1].size(); i++) Xa_[l + 1][i] += z2_[l][i];
     }
 
-    // final norm + head
     Xfin_.resize((size_t)T * D);
     rmsnorm_rows(Xa_[L].data(), T, D, p_.data() + nfinal_.off, Xfin_.data());
     logits_.assign((size_t)T * vocab_, 0.f);
     gemm(T, vocab_, D, Xfin_.data(), wteT_.data(), logits_.data(), kThreads);
 
-    // loss: mean CE over positions 0..T-2 (predict next token)
     double total = 0;
     int n = T > 1 ? T - 1 : 0;
     for (int i = 0; i < n; i++) {
@@ -252,16 +244,14 @@ void Model::backward_seq(const std::vector<int>& tokens) {
     (void)tokens;
     std::fill(g_.begin(), g_.end(), 0.f);
 
-    // transient per-position K/V grads (complete when their position is processed)
     std::vector<float> dK((size_t)L * max_seq_ * D, 0.f);
     std::vector<float> dV((size_t)L * max_seq_ * D, 0.f);
 
-    // softmax - onehot gradients for all positions
     std::vector<float> dlogits((size_t)T * V, 0.f);
     for (int i = 0; i < T; i++) {
         const float* row = logits_.data() + (size_t)i * V;
         float* drow = dlogits.data() + (size_t)i * V;
-        if (i + 1 >= T) continue;               // last position has no target
+        if (i + 1 >= T) continue;
         double mx = row[0];
         for (int j = 1; j < V; j++) if (row[j] > mx) mx = row[j];
         double sum = 0;
@@ -271,11 +261,10 @@ void Model::backward_seq(const std::vector<int>& tokens) {
     }
     int npos = T > 1 ? T - 1 : 0;
     if (npos > 0) {
-        float inv_n = 1.0f / (float)npos;   // forward loss is the mean over T-1 targets
+        float inv_n = 1.0f / (float)npos;
         for (size_t i = 0; i < dlogits.size(); i++) dlogits[i] *= inv_n;
     }
 
-    // head: dXfin = dlogits @ Wte ; dWte += dlogits^T @ Xfin
     std::vector<float> dlogitsT((size_t)V * T, 0.f);
     for (int i = 0; i < T; i++)
         for (int j = 0; j < V; j++)
@@ -292,7 +281,6 @@ void Model::backward_seq(const std::vector<int>& tokens) {
         rmsnorm_backward(Xa_[L].data() + (size_t)pos * D, p_.data() + nfinal_.off,
                          dXfin.data() + (size_t)pos * D, D, dx.data(), g_.data() + nfinal_.off);
         for (int l = L - 1; l >= 0; l--) {
-            // ---- FFN ----
             const float* hv = h_[l].data() + (size_t)pos * D;
             for (int j = 0; j < D; j++)
                 for (int i = 0; i < D; i++)
@@ -325,10 +313,6 @@ void Model::backward_seq(const std::vector<int>& tokens) {
                          + (double)dz3_[j] * p_[w3_[l].off + (size_t)i * D + j];
                 db[i] = (float)acc;
             }
-            // forward_seq runs the FFN norm on Y = Xa[l+1] - z2[l] and only afterwards
-            // adds z2 into Xa[l+1], so the stored activation is Y + z2. Reconstruct Y
-            // here: passing Xa[l+1] directly corrupts m, r and s, and with them every
-            // gradient below this point.
             {
                 const float* xa = Xa_[l + 1].data() + (size_t)pos * D;
                 const float* zz = z2_[l].data() + (size_t)pos * D;
@@ -338,7 +322,6 @@ void Model::backward_seq(const std::vector<int>& tokens) {
                              db.data(), D, dxffn.data(), g_.data() + nf_[l].off);
             for (int j = 0; j < D; j++) dXmid[j] = dx[j] + dxffn[j];
 
-            // ---- Attention ----
             const float* ov = O_[l].data() + (size_t)pos * D;
             for (int i = 0; i < D; i++)
                 for (int j = 0; j < D; j++)
@@ -403,7 +386,6 @@ void Model::backward_seq(const std::vector<int>& tokens) {
                              da.data(), D, dxatt.data(), g_.data() + na_[l].off);
             for (int j = 0; j < D; j++) dx[j] = dXmid[j] + dxatt[j];
         }
-        // embedding grads
         float* we = g_.data() + wte_.off;
         for (int j = 0; j < D; j++) we[(size_t)tokens[pos] * D + j] += dx[j];
     }
@@ -416,23 +398,20 @@ int Model::gen_token(const std::vector<int>& context, uint64_t& rng) {
     int D = dim_, L = layers_;
     int start = gpos_;
     int len = (int)context.size();
-    if (len > max_seq_) len = max_seq_;   // clamp: kc_/vc_/cos_/sin_ are max_seq-sized
+    if (len > max_seq_) len = max_seq_;
     std::vector<float> x(D), a(D), q(D), k(D), v(D), o(D), b(D);
     std::vector<float> z1(D), z3(D), h(D), z2(D), xf(D);
 
     for (int pos = start; pos < len; pos++) {
-        // embed
         const float* emb = p_.data() + wte_.off + (size_t)context[pos] * D;
         std::copy_n(emb, D, x.data());
         for (int l = 0; l < L; l++) {
-            // rmsnorm -> a
             double m = 0;
             for (int j = 0; j < D; j++) m += (double)x[j] * x[j];
             m /= D;
             float r = 1.0f / std::sqrt((float)m + (float)kEps);
             const float* nw = p_.data() + na_[l].off;
             for (int j = 0; j < D; j++) a[j] = x[j] * nw[j] * r;
-            // qkv projections (M=1, single thread)
             q.assign(D, 0.f); k.assign(D, 0.f); v.assign(D, 0.f);
             gemm(1, D, D, a.data(), p_.data() + wq_[l].off, q.data(), 1);
             gemm(1, D, D, a.data(), p_.data() + wk_[l].off, k.data(), 1);
@@ -441,12 +420,10 @@ int Model::gen_token(const std::vector<int>& context, uint64_t& rng) {
                 rope_row(q.data() + hh * hd_, pos, q.data() + hh * hd_);
                 rope_row(k.data() + hh * hd_, pos, k.data() + hh * hd_);
             }
-            // cache K/V
             float* kc = kc_.data() + ((size_t)l * max_seq_ + pos) * D;
             float* vc = vc_.data() + ((size_t)l * max_seq_ + pos) * D;
             std::copy_n(k.data(), D, kc);
             std::copy_n(v.data(), D, vc);
-            // causal attention, per head
             o.assign(D, 0.f);
             double scale = 1.0 / std::sqrt((double)hd_);
             for (int hd = 0; hd < heads_; hd++) {
@@ -471,11 +448,9 @@ int Model::gen_token(const std::vector<int>& context, uint64_t& rng) {
                     o[hd * hd_ + j] = (float)acc;
                 }
             }
-            // residual + O projection
             oproj_.assign((size_t)D, 0.f);
             gemm(1, D, D, o.data(), p_.data() + wo_[l].off, oproj_.data(), 1);
             for (int j = 0; j < D; j++) x[j] += oproj_[j];
-            // FFN
             m = 0;
             for (int j = 0; j < D; j++) m += (double)x[j] * x[j];
             m /= D;
@@ -494,7 +469,6 @@ int Model::gen_token(const std::vector<int>& context, uint64_t& rng) {
             gemm(1, D, D, h.data(), p_.data() + w2_[l].off, z2.data(), 1);
             for (int j = 0; j < D; j++) x[j] += z2[j];
         }
-        // final norm + head
         double m = 0;
         for (int j = 0; j < D; j++) m += (double)x[j] * x[j];
         m /= D;
@@ -578,7 +552,7 @@ bool Model::load_ckpt(const std::string& path, Model& m) {
     if (!f) return false;
     if (v <= 0 || d <= 0 || L <= 0 || H <= 0 || S <= 0) return false;
     if (v > 1000000 || d > 100000 || L > 10000 || H > 10000 || S > 1000000) return false;
-    if (d % H != 0) return false;   // hd_ = d/H must divide evenly
+    if (d % H != 0) return false;
     size_t n;
     f.read((char*)&n, 8);
     if (!f) return false;
@@ -599,4 +573,4 @@ bool Model::load_ckpt(const std::string& path, Model& m) {
     return true;
 }
 
-}  // namespace vsx
+}

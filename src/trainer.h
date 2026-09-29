@@ -27,4 +27,4 @@ private:
     float clip_grads(float max_norm);
 };
 
-}  // namespace vsx
+}

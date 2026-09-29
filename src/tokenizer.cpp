@@ -23,7 +23,6 @@ void BPE::train_file(const std::string& path, int target_vocab) {
     tok_str_.resize(256);
     for (int i = 0; i < 256; i++) tok_str_[i] = std::string(1, (char)i);
 
-    // initial symbol stream = raw bytes
     std::vector<int> data;
     data.reserve(text.size());
     for (unsigned char c : text) data.push_back((int)c);
@@ -40,13 +39,12 @@ void BPE::train_file(const std::string& path, int target_vocab) {
         int best = -1, best_c = 0;
         for (auto& kv : counts)
             if (kv.second > best_c) { best_c = kv.second; best = kv.first; }
-        if (best_c < 2) break;  // nothing worth merging
+        if (best_c < 2) break;
         int a = best >> 16, b = best & 0xffff;
         int new_id = (int)tok_str_.size();
         merges_.push_back({a, b});
         merge_rank_[pair_key(a, b)] = rank++;
         tok_str_.push_back(tok_str_[a] + tok_str_[b]);
-        // rewrite symbol stream
         std::vector<int> nd;
         nd.reserve(data.size());
         for (size_t i = 0; i < data.size(); i++) {
@@ -60,7 +58,7 @@ void BPE::train_file(const std::string& path, int target_vocab) {
         data.swap(nd);
         recount();
     }
-    (void)data;  // data retained; encode is independent of it
+    (void)data;
 }
 
 std::vector<int> BPE::encode(const std::string& text) const {
@@ -71,10 +69,10 @@ std::vector<int> BPE::encode(const std::string& text) const {
         int best_rank = -1, best_i = -1;
         for (size_t i = 0; i + 1 < ids.size(); i++) {
             auto it = merge_rank_.find(pair_key(ids[i], ids[i + 1]));
-            if (it == merge_rank_.end()) continue;   // never-trained pairs are left alone
+            if (it == merge_rank_.end()) continue;
             if (best_rank == -1 || it->second < best_rank) { best_rank = it->second; best_i = (int)i; }
         }
-        if (best_rank < 0) break;   // no known pair remains
+        if (best_rank < 0) break;
         int new_id = 256 + best_rank;
         std::vector<int> nd;
         nd.reserve(ids.size());
@@ -138,4 +136,4 @@ bool BPE::load(const std::string& path) {
     return true;
 }
 
-}  // namespace vsx
+}

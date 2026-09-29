@@ -30,6 +30,8 @@ jobs:
         run: cmd /c build.bat
 
       - name: Unit tests
+        env:
+          VSX_DEEP_GRAD: '1'
         run: .\vsx_tests.exe
 
       - name: Upload build artifacts

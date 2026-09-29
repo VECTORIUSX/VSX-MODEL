@@ -72,4 +72,4 @@ void Trainer::run(Dataset& ds, int steps, int seq_len, int ckpt_every) {
     }
 }
 
-}  // namespace vsx
+}
